@@ -10,6 +10,7 @@ const AUTO_QUEUE_COOLDOWN_MS = 4000;
 const AUTO_QUEUE_SCAN_DELAY_MS = 250;
 const AUTO_QUEUE_RETRY_MS = 500;
 const AUTO_QUEUE_MAX_ATTEMPTS = 60;
+const AUTO_QUEUE_MAX_LABEL_LENGTH = 40;
 const ENGINE_STOP_TIMEOUT_MS = 1000;
 const DEFAULT_SEARCH_DEPTH = 3;
 const STANDARD_STARTPOS_FEN = "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1";
@@ -162,6 +163,17 @@ function measureChessboardRect(chessboardElement) {
   return boundingRect;
 }
 
+function isComputerPlayPage() {
+  return (
+    typeof window !== "undefined" &&
+    /^\/play\/computer(?:\/|$)/i.test(window.location?.pathname || "")
+  );
+}
+
+function matchesComputerQueueKeyword(buttonText) {
+  return buttonText.includes("play again") || buttonText.includes("rematch");
+}
+
 function matchesQueueKeyword(buttonText, shouldMatchLeadingNew) {
   return GameController.AUTO_QUEUE_KEYWORDS.some((keyword) => {
     if (keyword === "new") {
@@ -305,6 +317,9 @@ class GameController {
 
   static AUTO_QUEUE_GENERIC_SELECTOR = "button:not([disabled]), [role='button']:not([disabled])";
 
+  static AUTO_QUEUE_EXCLUDED_ANCESTOR_SELECTOR =
+    "nav, header, [role='navigation'], #sb, .nav-menu-area";
+
   static AUTO_QUEUE_KEYWORDS = [
     "play again",
     "new opponent",
@@ -347,15 +362,20 @@ class GameController {
     this.autoMoveTimeoutId = null;
     this.autoQueueScanTimeoutId = null;
     this.gameOverRetryIntervalId = null;
-    this.lastAutoQueueClickMs = 0;
-    this.wasPlaying = getGameModeName(this.chessComGame?.getMode?.()) === "playing";
+    this._lastAutoQueueClickMs = 0;
+    const initialMode = getGameModeName(this.chessComGame?.getMode?.());
+    this.wasPlaying = initialMode === "playing";
+    this.hasFinishedGame = initialMode === "gameOver";
     this.anchorPositionFen = null;
     this.recordedUciMoves = [];
     this.lastObservedFen = null;
 
     this.chessComGame.on("Move", () => {
       if (this.isDestroyed) return;
-      if (getGameModeName(this.chessComGame?.getMode?.()) === "playing") this.wasPlaying = true;
+      if (getGameModeName(this.chessComGame?.getMode?.()) === "playing") {
+        this.wasPlaying = true;
+        this.hasFinishedGame = false;
+      }
       this.clearAutoMoveTimer();
       this.removeCurrentHintMarkings();
       if (this.chessComGame.getPlayingAs() === this.chessComGame.getTurn()) {
@@ -373,6 +393,10 @@ class GameController {
       const nextMode = getGameModeName(modeEvent?.data);
       if (nextMode === "playing") {
         this.wasPlaying = true;
+        this.hasFinishedGame = false;
+        this.lastAutoQueueClickMs = 0;
+        this.clearAutoQueueScanTimer();
+        this.clearGameOverRetryInterval();
         if (this.modeResetTimeoutId !== null) clearTimeout(this.modeResetTimeoutId);
         this.modeResetTimeoutId = setTimeout(() => {
           this.modeResetTimeoutId = null;
@@ -381,10 +405,15 @@ class GameController {
         }, 100);
       } else if (nextMode === "gameOver" || (this.wasPlaying && nextMode)) {
         this.wasPlaying = false;
+        this.hasFinishedGame = true;
         this.clearAutoMoveTimer();
         this.extension.engineClient?.stopEvaluation?.();
         this.removeCurrentHintMarkings();
-        if (!this.triggerAutoQueue()) this.handleGameOver();
+        if (this.triggerAutoQueue()) {
+          this.hasFinishedGame = false;
+        } else {
+          this.handleGameOver();
+        }
       }
     });
 
@@ -397,7 +426,9 @@ class GameController {
 
     this.chessComGame.on("ResetGame", () => {
       if (this.isDestroyed) return;
-      this.wasPlaying = getGameModeName(this.chessComGame?.getMode?.()) === "playing";
+      const isPlaying = getGameModeName(this.chessComGame?.getMode?.()) === "playing";
+      this.wasPlaying = isPlaying;
+      if (isPlaying) this.hasFinishedGame = false;
       if (this.resetGameTimeoutId !== null) clearTimeout(this.resetGameTimeoutId);
       this.resetGameTimeoutId = setTimeout(() => {
         this.resetGameTimeoutId = null;
@@ -421,6 +452,29 @@ class GameController {
 
     this.setupAutoQueueObserver();
     this.syncPositionHistory(true);
+  }
+
+  get lastAutoQueueClickMs() {
+    return this.extension ? this.extension.lastAutoQueueClickMs || 0 : this._lastAutoQueueClickMs || 0;
+  }
+
+  set lastAutoQueueClickMs(timestampMs) {
+    if (this.extension) {
+      this.extension.lastAutoQueueClickMs = timestampMs;
+    } else {
+      this._lastAutoQueueClickMs = timestampMs;
+    }
+  }
+
+  clearResetTimers() {
+    if (this.modeResetTimeoutId !== null) {
+      clearTimeout(this.modeResetTimeoutId);
+      this.modeResetTimeoutId = null;
+    }
+    if (this.resetGameTimeoutId !== null) {
+      clearTimeout(this.resetGameTimeoutId);
+      this.resetGameTimeoutId = null;
+    }
   }
 
   clearAutoMoveTimer() {
@@ -464,8 +518,11 @@ class GameController {
     const candidateButtons = document.querySelectorAll(buttonSelector);
     for (const candidateButton of candidateButtons) {
       if (candidateButton.disabled) continue;
-      const buttonText = candidateButton.textContent.trim().toLowerCase();
-      if (!buttonText || !labelPredicate(buttonText)) continue;
+      if (candidateButton.closest?.(GameController.AUTO_QUEUE_EXCLUDED_ANCESTOR_SELECTOR)) continue;
+      const buttonText = candidateButton.textContent.replace(/\s+/g, " ").trim().toLowerCase();
+      if (!buttonText || buttonText.length > AUTO_QUEUE_MAX_LABEL_LENGTH || !labelPredicate(buttonText)) {
+        continue;
+      }
       if (candidateButton.offsetWidth > 0 && candidateButton.offsetHeight > 0) {
         this.lastAutoQueueClickMs = nowMs;
         this.dispatchSimulatedClick(candidateButton);
@@ -493,15 +550,19 @@ class GameController {
       }
     }
 
+    const isComputerPage = isComputerPlayPage();
+    const matchesPrimaryKeyword = isComputerPage
+      ? matchesComputerQueueKeyword
+      : (buttonText) => matchesQueueKeyword(buttonText, false);
+    const matchesGenericKeyword = isComputerPage
+      ? matchesComputerQueueKeyword
+      : (buttonText) => matchesQueueKeyword(buttonText, true);
+
     return (
-      this.findAndClickQueueButton(
-        GameController.AUTO_QUEUE_SELECTORS,
-        (buttonText) => matchesQueueKeyword(buttonText, false),
-        nowMs
-      ) ||
+      this.findAndClickQueueButton(GameController.AUTO_QUEUE_SELECTORS, matchesPrimaryKeyword, nowMs) ||
       this.findAndClickQueueButton(
         GameController.AUTO_QUEUE_GENERIC_SELECTOR,
-        (buttonText) => matchesQueueKeyword(buttonText, true),
+        matchesGenericKeyword,
         nowMs
       )
     );
@@ -528,15 +589,29 @@ class GameController {
       if (this.autoQueueScanTimeoutId !== null) return;
       this.autoQueueScanTimeoutId = setTimeout(() => {
         this.autoQueueScanTimeoutId = null;
-        if (this.isDestroyed || getGameModeName(this.chessComGame?.getMode?.()) === "playing") return;
+        const currentMode = getGameModeName(this.chessComGame?.getMode?.());
+        if (this.isDestroyed || currentMode === "playing") return;
         const exitedPlaying = this.wasPlaying;
         this.wasPlaying = false;
-        if (!this.triggerAutoQueue() && exitedPlaying) this.handleGameOver();
+        if (exitedPlaying || currentMode === "gameOver") {
+          this.hasFinishedGame = true;
+        }
+        if (!this.hasFinishedGame) return;
+        if (this.triggerAutoQueue()) {
+          this.hasFinishedGame = false;
+        } else if (exitedPlaying) {
+          this.handleGameOver();
+        }
       }, AUTO_QUEUE_SCAN_DELAY_MS);
     });
 
     this.autoQueueMutationObserver.observe(observeRoot, { childList: true, subtree: true });
-    this.triggerAutoQueue();
+    if (this.hasFinishedGame || getGameModeName(this.chessComGame?.getMode?.()) === "gameOver") {
+      this.hasFinishedGame = true;
+      if (this.triggerAutoQueue()) {
+        this.hasFinishedGame = false;
+      }
+    }
   }
 
   handleGameOver() {
@@ -545,8 +620,15 @@ class GameController {
     this.clearGameOverRetryInterval();
     let attemptCount = 0;
     this.gameOverRetryIntervalId = setInterval(() => {
+      if (this.isDestroyed || getGameModeName(this.chessComGame?.getMode?.()) === "playing") {
+        this.clearGameOverRetryInterval();
+        return;
+      }
       attemptCount++;
-      if (attemptCount > AUTO_QUEUE_MAX_ATTEMPTS || this.triggerAutoQueue()) {
+      if (this.triggerAutoQueue()) {
+        this.hasFinishedGame = false;
+        this.clearGameOverRetryInterval();
+      } else if (attemptCount > AUTO_QUEUE_MAX_ATTEMPTS) {
         this.clearGameOverRetryInterval();
       }
     }, AUTO_QUEUE_RETRY_MS);
@@ -646,14 +728,7 @@ class GameController {
 
   destroy() {
     this.isDestroyed = true;
-    if (this.modeResetTimeoutId !== null) {
-      clearTimeout(this.modeResetTimeoutId);
-      this.modeResetTimeoutId = null;
-    }
-    if (this.resetGameTimeoutId !== null) {
-      clearTimeout(this.resetGameTimeoutId);
-      this.resetGameTimeoutId = null;
-    }
+    this.clearResetTimers();
     this.removeEvaluationBar();
     this.removeCurrentHintMarkings();
     this.removeLastAnalysisMarkings();
@@ -828,8 +903,13 @@ class GameController {
   }
 
   resetGame() {
-    this.lastAutoQueueClickMs = 0;
-    this.wasPlaying = getGameModeName(this.chessComGame?.getMode?.()) === "playing";
+    const isPlaying = getGameModeName(this.chessComGame?.getMode?.()) === "playing";
+    if (isPlaying) {
+      this.lastAutoQueueClickMs = 0;
+      this.hasFinishedGame = false;
+    }
+    this.wasPlaying = isPlaying;
+    this.clearResetTimers();
     this.clearAutoMoveTimer();
     this.clearAutoQueueScanTimer();
     this.clearGameOverRetryInterval();
@@ -1820,6 +1900,7 @@ class UciEngineClient {
 class BetterMintExtension {
   constructor(chessboardElement, initialExtensionOptions) {
     this.extensionOptions = Object.assign({}, initialExtensionOptions);
+    this.lastAutoQueueClickMs = 0;
     this.gameController = new GameController(this, chessboardElement);
     this.engineClient = new UciEngineClient(this);
     window.addEventListener(
